@@ -10,6 +10,7 @@ set_target_properties(grpc_ps_client PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(grpc_ps_client PUBLIC
     ${PROJECT_BINARY_DIR}/src/ps/proto
+    $<TARGET_PROPERTY:gRPC::grpc++,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 

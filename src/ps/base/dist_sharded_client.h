@@ -387,6 +387,29 @@ public:
   int UpdateParameter(const std::string& table_name,
                       const base::ConstArray<uint64_t>& keys,
                       const base::RecTensor& grads) override {
+    return UpdateParameterImpl(table_name, keys, grads, "");
+  }
+
+  // Replays require identical ordering, routing and chunk size. IDs are scoped
+  // to the table and must not be reused by independent writers.
+  int UpdateParameterWithId(const std::string& table_name,
+                            const base::ConstArray<uint64_t>& keys,
+                            const base::RecTensor& grads,
+                            const std::string& request_id) override {
+    // Reserve space for two separators, a shard int and a size_t chunk index.
+    if (request_id.empty() || request_id.size() > 480 ||
+        table_name.size() > 256) {
+      LOG(ERROR) << "Invalid update request identity";
+      return -1;
+    }
+    return UpdateParameterImpl(table_name, keys, grads, request_id);
+  }
+
+private:
+  int UpdateParameterImpl(const std::string& table_name,
+                          const base::ConstArray<uint64_t>& keys,
+                          const base::RecTensor& grads,
+                          const std::string& request_id) {
     if (!IsFloatEmbeddingValues(grads, static_cast<int64_t>(keys.Size()))) {
       LOG(ERROR) << "UpdateParameter keys/grads size mismatch: " << keys.Size();
       return -1;
@@ -396,7 +419,13 @@ public:
     }
 
     std::vector<std::vector<uint64_t>> partitioned_keys;
-    PartitionKeys(keys, partitioned_keys);
+    partitioned_keys.resize(num_shards_);
+    std::vector<std::vector<size_t>> indices(num_shards_);
+    for (size_t i = 0; i < keys.Size(); ++i) {
+      const int shard = GetShardId(keys[i]);
+      partitioned_keys[shard].push_back(keys[i]);
+      indices[shard].push_back(i);
+    }
     const int64_t D = grads.shape(1);
 
     std::vector<base::RecTensor> partitioned_grads;
@@ -404,10 +433,10 @@ public:
     for (int shard_id = 0; shard_id < num_shards_; ++shard_id) {
       partitioned_grads.emplace_back(
           std::vector<int64_t>{
-              static_cast<int64_t>(key_index_mapping_[shard_id].size()), D},
+              static_cast<int64_t>(indices[shard_id].size()), D},
           base::DataType::FLOAT32);
       GatherEmbeddingRows(
-          grads, key_index_mapping_[shard_id], partitioned_grads[shard_id]);
+          grads, indices[shard_id], partitioned_grads[shard_id]);
     }
 
     std::vector<std::future<int>> futures;
@@ -438,8 +467,19 @@ public:
               base::RecTensor grad_chunk(
                   shard_src + start * static_cast<size_t>(D),
                   {static_cast<int64_t>(end - start), D});
-              if (client->UpdateParameter(
-                      table_name, shard_chunk, grad_chunk) != 0) {
+              const std::string child_id =
+                  request_id.empty()
+                      ? ""
+                      : request_id + ":" + std::to_string(shard_id) + ":" +
+                            std::to_string(start / static_cast<size_t>(
+                                                       max_keys_per_request_));
+              const int rc =
+                  request_id.empty()
+                      ? client->UpdateParameter(
+                            table_name, shard_chunk, grad_chunk)
+                      : client->UpdateParameterWithId(
+                            table_name, shard_chunk, grad_chunk, child_id);
+              if (rc != 0) {
                 return -1;
               }
             }
@@ -447,16 +487,16 @@ public:
           }));
     }
 
+    bool success = true;
     for (auto& future : futures) {
       if (future.get() != 0) {
-        LOG(ERROR) << "Failed to update parameters on one of the shards";
-        return -1;
+        success = false;
       }
     }
-
-    return 0;
+    return success ? 0 : -1;
   }
 
+public:
   int64_t SparseGradientCommit(const std::string& table,
                                SparseGradientCommitHeader h,
                                const base::ConstArray<uint64_t>& keys,

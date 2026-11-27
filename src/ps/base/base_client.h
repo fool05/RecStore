@@ -97,7 +97,19 @@ public:
   virtual int UpdateParameter(const std::string& table_name,
                               const base::ConstArray<uint64_t>& keys,
                               const base::RecTensor& grads) = 0;
+  virtual int UpdateParameterWithId(
+      const std::string& table_name,
+      const base::ConstArray<uint64_t>& keys,
+      const base::RecTensor& grads,
+      const std::string& request_id) {
+    (void)table_name;
+    (void)keys;
+    (void)grads;
+    (void)request_id;
 
+    LOG(ERROR) << "Idempotent UpdateParameter is not supported";
+    return -1;
+  }
   virtual int InitEmbeddingTable(const std::string& table_name,
                                  const EmbeddingTableConfig& config) = 0;
 

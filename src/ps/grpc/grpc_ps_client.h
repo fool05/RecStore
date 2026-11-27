@@ -129,6 +129,11 @@ public:
                       const base::ConstArray<uint64_t>& keys,
                       const base::RecTensor& grads) override;
 
+  int UpdateParameterWithId(const std::string& table_name,
+                            const base::ConstArray<uint64_t>& keys,
+                            const base::RecTensor& grads,
+                            const std::string& request_id) override;
+
   int InitEmbeddingTable(const std::string& table_name,
                          const recstore::EmbeddingTableConfig& config) override;
 
@@ -165,4 +170,9 @@ private:
   std::unordered_map<uint64_t, struct PrefetchBatch> prefetch_batches_;
   // start from 1
   uint64_t next_prefetch_id_ = 1;
+
+  int UpdateParameterImpl(const std::string& table_name,
+                          const base::ConstArray<uint64_t>& keys,
+                          const base::RecTensor& grads,
+                          const std::string& request_id);
 };

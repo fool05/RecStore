@@ -679,6 +679,27 @@ bool GRPCParameterClient::PutParameter(const std::vector<uint64_t>& keys,
 int GRPCParameterClient::UpdateParameter(const std::string& table_name,
                                          const base::ConstArray<uint64_t>& keys,
                                          const base::RecTensor& grads) {
+  return UpdateParameterImpl(table_name, keys, grads, "");
+}
+
+int GRPCParameterClient::UpdateParameterWithId(
+    const std::string& table_name,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads,
+    const std::string& request_id) {
+  if (request_id.empty() || request_id.size() > 512 ||
+      table_name.size() > 256) {
+    LOG(ERROR) << "Invalid update request identity";
+    return -1;
+  }
+  return UpdateParameterImpl(table_name, keys, grads, request_id);
+}
+
+int GRPCParameterClient::UpdateParameterImpl(
+    const std::string& table_name,
+    const base::ConstArray<uint64_t>& keys,
+    const base::RecTensor& grads,
+    const std::string& request_id) {
 #ifdef ENABLE_PERF_REPORT
   auto start_time         = std::chrono::high_resolution_clock::now();
   const uint64_t trace_id = recstore::g_trace_id;
@@ -709,6 +730,7 @@ int GRPCParameterClient::UpdateParameter(const std::string& table_name,
   UpdateParameterRequest request;
   UpdateParameterResponse response;
   request.set_table_name(table_name);
+  request.set_request_id(request_id);
   compressor.ToBlock(request.mutable_gradients());
   if (request.gradients().empty()) {
     LOG(WARNING) << "UpdateParameter no serialized gradients payload";
@@ -771,7 +793,6 @@ int GRPCParameterClient::UpdateParameter(const std::string& table_name,
   }
   return response.success() ? 0 : -1;
 }
-
 int GRPCParameterClient::InitEmbeddingTable(
     const std::string& table_name,
     const recstore::EmbeddingTableConfig& config) {

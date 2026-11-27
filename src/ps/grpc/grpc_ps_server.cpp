@@ -24,6 +24,7 @@
 #include "ps/base/parameters.h"
 #include "ps/base/shard_endpoint.h"
 #include "src/base/config.h"
+#include "ps/base/update_payload_validator.h"
 
 #ifdef ENABLE_PERF_REPORT
 #  include <chrono>
@@ -263,7 +264,11 @@ private:
                  CommandResponse* reply) override {
     if (request->command() == PSCommand::CLEAR_PS) {
       LOG(WARNING) << "[PS Command] Clear All";
-      cache_ps_->Clear();
+      try {
+        cache_ps_->Clear();
+      } catch (const std::exception& e) {
+        return Status(grpc::StatusCode::FAILED_PRECONDITION, e.what());
+      }
     } else if (request->command() == PSCommand::RELOAD_PS) {
       LOG(WARNING) << "[PS Command] Reload PS";
       CHECK_NE(request->arg1().size(), 0);
@@ -282,7 +287,11 @@ private:
         arg2.push_back(each);
       }
 
-      cache_ps_->Initialize(arg1, arg2);
+      try {
+        cache_ps_->Initialize(arg1, arg2);
+      } catch (const std::exception& e) {
+        return Status(grpc::StatusCode::FAILED_PRECONDITION, e.what());
+      }
     } else if (request->command() == PSCommand::SAVE_CHECKPOINT ||
                request->command() == PSCommand::LOAD_CHECKPOINT) {
       if (request->arg1_size() != 1 || request->arg2_size() != 1 ||
@@ -454,20 +463,26 @@ private:
 #endif
     try {
       table_name = request->table_name();
-      const ParameterCompressReader* reader =
-          reinterpret_cast<const ParameterCompressReader*>(
-              request->gradients().data());
-      size = reader->item_size();
-
+      if (request->request_id().size() > 512 || table_name.size() > 256) {
+        return Status(grpc::StatusCode::INVALID_ARGUMENT,
+                      "Update request ID or table name too long");
+      }
+      const auto payload = recstore::DecodeUpdatePayload(request->gradients());
+      size               = static_cast<int>(payload.keys.size());
 #ifdef ENABLE_PERF_REPORT
       before_cache_update_time = std::chrono::high_resolution_clock::now();
 #endif
-      success = cache_ps_->UpdateParameter(table_name, reader, 0);
-
+      success = request->request_id().empty()
+                  ? cache_ps_->UpdateParameter(table_name, payload, 0)
+                  : cache_ps_->UpdateParameterOnce(
+                        table_name, payload, 0, request->request_id());
       RECSTORE_LOG_EVERY_MS(INFO, 2000)
           << "UpdateParameter: table=" << table_name << ", keys=" << size;
 
       reply->set_success(success);
+    } catch (const std::invalid_argument& e) {
+      reply->set_success(false);
+      return Status(grpc::StatusCode::INVALID_ARGUMENT, e.what());
     } catch (const std::exception& e) {
       LOG(ERROR) << "UpdateParameter error: " << e.what();
       reply->set_success(false);

@@ -210,6 +210,20 @@ target_link_libraries(test_optimizer PUBLIC
 )
 add_test(NAME test_optimizer COMMAND test_optimizer)
 
+add_executable(test_cache_ps_update_once test_cache_ps_update_once.cpp)
+target_link_libraries(test_cache_ps_update_once PRIVATE
+    ps_base
+    kv_engine
+    sparse_tensor
+    TBB::tbb
+    gtest_main
+)
+add_test(NAME test_cache_ps_update_once COMMAND test_cache_ps_update_once)
+set_tests_properties(test_cache_ps_update_once PROPERTIES
+    LABELS "ps_unit"
+    TIMEOUT 30
+)
+
 add_executable(test_shm_file test_shm_file.cpp)
 target_link_libraries(test_shm_file PUBLIC
     base

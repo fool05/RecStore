@@ -553,6 +553,11 @@ void BRPCParameterServiceImpl::UpdateParameter(
   brpc::ClosureGuard done_guard(done);
 
   brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+  if (!request->request_id().empty()) {
+    reply->set_success(false);
+    cntl->SetFailed("Request ID deduplication is not supported by bRPC");
+    return;
+  }
 
 #ifdef ENABLE_PERF_REPORT
   auto start_time   = std::chrono::high_resolution_clock::now();

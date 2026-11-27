@@ -7,6 +7,8 @@
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -74,7 +76,7 @@ void TestBasicConfig(const std::vector<int>& ports) {
     std::cout << "Recstore config parsed successfully, shard count: "
               << client.shard_count() << std::endl;
   } catch (const std::exception& e) {
-    std::cerr << "Recstore config test failed: " << e.what() << std::endl;
+    LOG(FATAL) << "Recstore config test failed: " << e.what();
   }
 }
 
@@ -111,8 +113,7 @@ void TestDirectClient(const std::vector<int>& ports) {
 
     std::cout << "All direct client operations passed!" << std::endl;
   } catch (const std::exception& e) {
-    std::cout << "Test skipped (servers not available): " << e.what()
-              << std::endl;
+    LOG(FATAL) << "Integration test failed: " << e.what();
   }
 }
 
@@ -151,8 +152,7 @@ void TestLargeBatch(const std::vector<int>& ports) {
 
     std::cout << "Large batch test passed!" << std::endl;
   } catch (const std::exception& e) {
-    std::cout << "Test skipped (servers not available): " << e.what()
-              << std::endl;
+    LOG(FATAL) << "Integration test failed: " << e.what();
   }
 }
 
@@ -293,6 +293,148 @@ void TestShardFailurePropagation() {
   std::cout << "Failure propagation test passed!" << std::endl;
 }
 
+void TestDistributedUpdateWithId(const std::vector<int>& ports) {
+  std::cout << "\n=== Testing Distributed UpdateWithId ===" << std::endl;
+
+  json config = {
+      {"distributed_client",
+       {{"servers",
+         {{{"host", "127.0.0.1"}, {"port", ports[0]}, {"shard", 0}},
+          {{"host", "127.0.0.1"}, {"port", ports[1]}, {"shard", 1}}}},
+        {"num_shards", 2},
+        {"hash_method", "simple_mod"},
+        {"max_keys_per_request", 1}}}};
+
+  DistributedGRPCParameterClient client(config);
+
+  const std::string table_name = "issue271_dist_update_id";
+  const recstore::EmbeddingTableConfig table_config{128, 4};
+
+  CHECK_GE(client.InitEmbeddingTable(table_name, table_config), 0);
+
+  std::vector<uint64_t> keys{100, 101, 102, 103};
+  base::ConstArray<uint64_t> keys_array(keys);
+
+  auto initial = OwnedEmbedding(
+      4, 4, {10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0});
+
+  CHECK_EQ(client.PutParameter(keys_array, initial), 0);
+
+  auto grads = OwnedEmbedding(
+      4, 4, {100, 0, 0, 0, 100, 0, 0, 0, 100, 0, 0, 0, 100, 0, 0, 0});
+
+  const std::vector<std::string> ids{"A-1001", "A-1001", "A-1002"};
+
+  for (size_t step = 0; step < ids.size(); ++step) {
+    CHECK_EQ(
+        client.UpdateParameterWithId(table_name, keys_array, grads, ids[step]),
+        0);
+
+    auto fetched = OwnedEmbedding(4, 4, std::vector<float>(16, -1.0f));
+
+    CHECK_EQ(client.GetParameter(keys_array, fetched), 0);
+
+    std::vector<float> expected(16, 0.0f);
+
+    const float updates = step == 2 ? 2.0f : 1.0f;
+
+    for (size_t row = 0; row < 4; ++row) {
+      expected[row * 4] = 10.0f * static_cast<float>(row + 1) - updates;
+    }
+
+    CHECK(TensorEq(fetched, expected)) << "Unexpected values at step " << step;
+
+    std::cout << "[PASS] step=" << step << ", request_id=" << ids[step]
+              << std::endl;
+  }
+}
+
+// Fault injection exists only in this test client; successful calls use gRPC.
+class PartialRetryClient : public GRPCParameterClient {
+public:
+  explicit PartialRetryClient(json config) : GRPCParameterClient(config) {}
+
+  int UpdateParameterWithId(const std::string& table,
+                            const base::ConstArray<uint64_t>& keys,
+                            const base::RecTensor& grads,
+                            const std::string& id) override {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      CHECK_EQ(keys.Size(), 1u);
+      attempts[keys[0]].push_back(id);
+      if (fail_once && keys[0] == 205) {
+        fail_once = false;
+        return -1; // This chunk never reaches the server on the first attempt.
+      }
+    }
+    return GRPCParameterClient::UpdateParameterWithId(table, keys, grads, id);
+  }
+
+  inline static std::mutex mu;
+  inline static bool fail_once = true;
+  inline static std::map<uint64_t, std::vector<std::string>> attempts;
+};
+
+void TestPartialShardRetry(const std::vector<int>& ports) {
+  std::cout << "=== Testing Partial Shard Retry ===" << std::endl;
+  json config = {
+      {"distributed_client",
+       {{"servers",
+         {{{"host", "127.0.0.1"}, {"port", ports[0]}, {"shard", 0}},
+          {{"host", "127.0.0.1"}, {"port", ports[1]}, {"shard", 1}}}},
+        {"num_shards", 2},
+        {"hash_method", "simple_mod"},
+        {"max_keys_per_request", 1}}}};
+  DistributedShardedClient<PartialRetryClient> client(config, "GRPC-test");
+  const std::string table = "issue271_partial_retry";
+  CHECK_GE(client.InitEmbeddingTable(table, {128, 4}), 0);
+  std::vector<uint64_t> keys{200, 201, 202, 203, 204, 205};
+  base::ConstArray<uint64_t> key_array(keys);
+  std::vector<float> initial(24, 0), gradient(24, 0);
+  for (size_t row = 0; row < keys.size(); ++row) {
+    initial[row * 4]  = 10 * (row + 1);
+    gradient[row * 4] = 100;
+  }
+  auto values = OwnedEmbedding(6, 4, initial);
+  auto grads  = OwnedEmbedding(6, 4, gradient);
+  CHECK_EQ(client.PutParameter(key_array, values), 0);
+  auto verify = [&](int updates, bool partial) {
+    auto fetched = OwnedEmbedding(6, 4, std::vector<float>(24, -1));
+    CHECK_EQ(client.GetParameter(key_array, fetched), 0);
+    auto expected = initial;
+    for (size_t row = 0; row < keys.size(); ++row) {
+      expected[row * 4] -= partial && keys[row] == 205 ? 0 : updates;
+    }
+    CHECK(TensorEq(fetched, expected));
+  };
+  CHECK_EQ(client.UpdateParameterWithId(table, key_array, grads, "partial"),
+           -1);
+  verify(1, true);
+  CHECK_EQ(client.UpdateParameterWithId(table, key_array, grads, "partial"), 0);
+  verify(1, false);
+  CHECK_EQ(client.UpdateParameterWithId(table, key_array, grads, "partial"), 0);
+  verify(1, false);
+  CHECK_EQ(client.UpdateParameterWithId(table, key_array, grads, "fresh"), 0);
+  verify(2, false);
+  for (uint64_t key : keys) {
+    const auto& ids = PartialRetryClient::attempts.at(key);
+    const std::string suffix =
+        ":" + std::to_string(key % 2) + ":" + std::to_string((key - 200) / 2);
+    CHECK_EQ(ids.size(), 4u);
+    CHECK_EQ(ids[0], "partial" + suffix);
+    CHECK_EQ(ids[1], ids[0]);
+    CHECK_EQ(ids[2], ids[0]);
+    CHECK_EQ(ids[3], "fresh" + suffix);
+  }
+  CHECK_EQ(client.UpdateParameterWithId(
+               table, key_array, grads, std::string(481, 'x')),
+           -1);
+  verify(2, false);
+  std::cout << "Partial shard retry passed: six stable child IDs, each row "
+               "updated once per logical ID"
+            << std::endl;
+}
+
 int main(int argc, char** argv) {
   DisableGrpcTracingEnv();
   base::Init(&argc, &argv);
@@ -304,7 +446,12 @@ int main(int argc, char** argv) {
       recstore::test::PSServerLauncher::LoadOptionsFromEnvironment();
   launch_options.override_ps_type = "GRPC";
   launch_options.override_ports   = ports;
+  const auto decision =
+      recstore::test::PSServerLauncher::EvaluateLaunchDecision(launch_options);
+  CHECK(decision.open_ports.empty())
+      << "Test ports are occupied; refusing to reuse a server";
   recstore::test::ScopedPSServer server(launch_options, true);
+  CHECK(server.Launcher().GetResult().started_new_process);
 
   std::cout << "=== Distributed gRPC PS client tests ===" << std::endl;
   std::cout << std::endl;
@@ -324,6 +471,9 @@ int main(int argc, char** argv) {
   TestPrefetchConcurrency(ports);
   std::cout << std::endl;
 
+  TestDistributedUpdateWithId(ports);
+  std::cout << std::endl;
+  TestPartialShardRetry(ports);
   TestShardFailurePropagation();
   std::cout << std::endl;
 

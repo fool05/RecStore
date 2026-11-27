@@ -5,19 +5,27 @@
 #include <boost/coroutine2/all.hpp>
 #include <cstring>
 #include <cstdint>
+#include <climits>
 #include <exception>
 #include <experimental/filesystem>
+#include <functional>
 #include <mutex>
+#include <shared_mutex>
+#include <memory>
+#include <string>
+#include <utility>
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <condition_variable>
 
 #include "base/array.h"
 #include "base/factory.h"
 #include "base/log.h" // NOLINT
 #include "base/timer.h"
 #include "parameters.h"
+#include "update_payload_validator.h"
 #include "storage/kv_engine/base_kv.h"
 #include "storage/kv_engine/engine_factory.h"
 #include "storage/kv_engine/engine_selector.h"
@@ -92,6 +100,8 @@ public:
   }
 
   void Clear() {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    RejectResetAfterUpdateRequests();
     std::lock_guard<std::mutex> lock(checkpoint_mu_);
     base_kv_->clear();
     active_checkpoint_identity_.clear();
@@ -100,6 +110,8 @@ public:
   }
 
   void LoadFakeData(int64_t key_capacity, int value_size) {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    RejectResetAfterUpdateRequests();
     std::lock_guard<std::mutex> lock(checkpoint_mu_);
     checkpoint_dirty_.store(true, std::memory_order_relaxed);
     base_kv_->LoadFakeData(key_capacity, value_size);
@@ -107,12 +119,15 @@ public:
 
   bool LoadCkpt(const std::vector<std::string>& model_config_path,
                 const std::vector<std::string>& emb_file_path) {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    RejectResetAfterUpdateRequests();
     // base_kv_->loadCkpt();
     // LoadFakeData(KEY_CNT);
     return true;
   }
 
   bool SaveCheckpoint(const std::string& path, const std::string& metadata) {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
     const std::string identity = CheckpointIdentity(metadata);
     std::lock_guard<std::mutex> lock(checkpoint_mu_);
     if (!base_kv_->SaveCheckpoint(path, metadata)) {
@@ -126,6 +141,8 @@ public:
 
   bool LoadCheckpoint(const std::string& path,
                       const std::string& expected_metadata) {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    RejectResetAfterUpdateRequests();
     const std::string identity = CheckpointIdentity(expected_metadata);
     std::lock_guard<std::mutex> lock(checkpoint_mu_);
     if (!checkpoint_dirty_.load(std::memory_order_relaxed) &&
@@ -587,6 +604,7 @@ public:
                 uint64_t num_embeddings,
                 uint64_t embedding_dim,
                 uint64_t table_id = 0) {
+    std::unique_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
     std::lock_guard<std::mutex> lock(checkpoint_mu_);
     EmbeddingTableConfig config{num_embeddings, embedding_dim, table_id};
     const auto existing = table_configs_.find(table_name);
@@ -610,14 +628,82 @@ public:
   bool UpdateParameter(const std::string& table_name,
                        const ParameterCompressReader* reader,
                        unsigned tid) {
+    std::shared_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
     if (!optimizer_) {
       LOG(ERROR) << "Optimizer not initialized. Please call InitTable first.";
       return false;
     }
 
-    optimizer_->Update(table_name, reader, tid);
+    std::lock_guard<std::mutex> lock(checkpoint_mu_);
     MarkCheckpointDirty();
+    optimizer_->Update(table_name, reader, tid);
     return true;
+  }
+
+  bool UpdateParameter(const std::string& table_name,
+                       const recstore::DecodedUpdatePayload& payload,
+                       unsigned tid) {
+    std::shared_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    ValidateDecodedUpdate(table_name, payload);
+    return ApplyDecodedUpdate(table_name, payload, tid);
+  }
+
+  bool UpdateParameterOnce(const std::string& table_name,
+                           const recstore::DecodedUpdatePayload& payload,
+                           unsigned tid,
+                           const std::string& request_id) {
+    std::shared_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
+    if (request_id.empty() || request_id.size() > 512 ||
+        table_name.size() > 256) {
+      LOG(ERROR) << "Invalid update request identity";
+      return false;
+    }
+
+    ValidateDecodedUpdate(table_name, payload);
+    const std::string signature = MakeUpdatePayloadSignature(payload);
+    auto [record, result] =
+        GetOrRegisterUpdateRequest(table_name, request_id, signature);
+
+    if (result == RegisterResult::CONFLICT) {
+      LOG(ERROR) << "Conflicting update payload for request ID";
+      return false;
+    }
+
+    if (result == RegisterResult::DUPLICATE) {
+      std::unique_lock<std::mutex> lock(update_request_mu_);
+      record->cv.wait(lock, [&] {
+        if (record->state == UpdateRequestState::IN_PROGRESS &&
+            update_request_test_hooks_ != nullptr) {
+          ++update_request_test_hooks_->in_progress_observations;
+          update_request_test_hooks_->wait_entered.notify_all();
+        }
+        return record->state != UpdateRequestState::IN_PROGRESS;
+      });
+      return record->state == UpdateRequestState::COMMITTED;
+    }
+
+    // NEW_REQUEST: this thread owns the sole execution for this request.
+    try {
+      if (update_request_test_hooks_ != nullptr &&
+          update_request_test_hooks_->before_update) {
+        update_request_test_hooks_->before_update();
+      }
+      const bool success = ApplyDecodedUpdate(table_name, payload, tid);
+      {
+        std::lock_guard<std::mutex> lock(update_request_mu_);
+        record->state = success ? UpdateRequestState::COMMITTED
+                                : UpdateRequestState::UNKNOWN;
+      }
+      record->cv.notify_all();
+      return success;
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lock(update_request_mu_);
+        record->state = UpdateRequestState::UNKNOWN;
+      }
+      record->cv.notify_all();
+      throw;
+    }
   }
 
   bool UpdateParameterFlat(
@@ -627,6 +713,7 @@ public:
       int64_t num_rows,
       int64_t embedding_dim,
       unsigned tid) {
+    std::shared_lock<std::shared_mutex> lifecycle(update_lifecycle_mu_);
     if (grads == nullptr) {
       LOG(ERROR) << "UpdateParameterFlat grads pointer is null";
       return false;
@@ -645,13 +732,24 @@ public:
       LOG(ERROR) << "Optimizer not initialized. Please call InitTable first.";
       return false;
     }
+    std::lock_guard<std::mutex> lock(checkpoint_mu_);
+    MarkCheckpointDirty();
     optimizer_->UpdateFlat(
         table_name, keys, grads, num_rows, embedding_dim, tid);
-    MarkCheckpointDirty();
     return true;
   }
 
 private:
+  friend class CachePSUpdateOnceTestPeer;
+
+  struct UpdateRequestTestHooks {
+    std::function<void()> before_update;
+    std::condition_variable wait_entered;
+    size_t in_progress_observations = 0;
+  };
+
+  UpdateRequestTestHooks* update_request_test_hooks_ = nullptr;
+
   recstore::SparseGradientCommitCoordinator sparse_gradient_commits_;
   void MarkCheckpointDirty() {
     if (!checkpoint_dirty_.load(std::memory_order_relaxed)) {
@@ -669,6 +767,116 @@ private:
           "checkpoint metadata requires identity and non-empty checkpoint_id");
     }
     return parsed.dump();
+  }
+
+  enum class UpdateRequestState { IN_PROGRESS, COMMITTED, UNKNOWN };
+
+  enum class RegisterResult { NEW_REQUEST, DUPLICATE, CONFLICT };
+
+  struct UpdateRequestRecord {
+    UpdateRequestState state = UpdateRequestState::IN_PROGRESS;
+    std::condition_variable cv;
+    std::string payload_signature;
+  };
+
+  std::mutex update_request_mu_;
+  std::unordered_map<
+      std::string,
+      std::unordered_map<std::string, std::shared_ptr<UpdateRequestRecord>>>
+      update_request_;
+
+  // These limits bound retained identities without evicting committed records.
+  size_t update_request_count_     = 0;
+  size_t update_request_bytes_     = 0;
+  size_t max_update_requests_      = 100000;
+  size_t max_update_request_bytes_ = 64 * 1024 * 1024;
+  std::shared_mutex update_lifecycle_mu_;
+
+  void RejectResetAfterUpdateRequests() {
+    std::lock_guard<std::mutex> lock(update_request_mu_);
+    if (update_request_count_ != 0) {
+      throw std::runtime_error(
+          "Reset rejected: process-local update request records are active");
+    }
+  }
+
+  void
+  ValidateDecodedUpdate(const std::string& table_name,
+                        const recstore::DecodedUpdatePayload& payload) const {
+    const auto table = table_configs_.find(table_name);
+    if (table == table_configs_.end() || payload.dim <= 0 ||
+        static_cast<uint64_t>(payload.dim) != table->second.embedding_dim ||
+        payload.keys.empty() ||
+        payload.keys.size() > static_cast<size_t>(INT_MAX) ||
+        payload.gradients.size() / static_cast<size_t>(payload.dim) !=
+            payload.keys.size() ||
+        payload.gradients.size() % static_cast<size_t>(payload.dim) != 0) {
+      throw std::invalid_argument("Invalid table or update dimensions");
+    }
+  }
+
+  bool ApplyDecodedUpdate(const std::string& table_name,
+                          const recstore::DecodedUpdatePayload& payload,
+                          unsigned tid) {
+    // gRPC updates use tid 0. Serialize optimizer access, including overlapping
+    // keys with different IDs, and coordinate checkpoint snapshots.
+    std::lock_guard<std::mutex> lock(checkpoint_mu_);
+    base::ConstArray<uint64_t> keys(payload.keys);
+    // Even an exception may follow a partial mutation.
+    MarkCheckpointDirty();
+    optimizer_->UpdateFlat(
+        table_name,
+        keys,
+        payload.gradients.data(),
+        payload.keys.size(),
+        payload.dim,
+        tid);
+    return true;
+  }
+
+  static std::string
+  MakeUpdatePayloadSignature(const recstore::DecodedUpdatePayload& payload) {
+    const uint64_t count = payload.keys.size();
+    std::string signature;
+    signature.append(reinterpret_cast<const char*>(&count), sizeof(count));
+    signature.append(
+        reinterpret_cast<const char*>(&payload.dim), sizeof(payload.dim));
+    signature.append(reinterpret_cast<const char*>(payload.keys.data()),
+                     payload.keys.size() * sizeof(uint64_t));
+    signature.append(reinterpret_cast<const char*>(payload.gradients.data()),
+                     payload.gradients.size() * sizeof(float));
+    return signature;
+  }
+
+  std::pair<std::shared_ptr<UpdateRequestRecord>, RegisterResult>
+  GetOrRegisterUpdateRequest(const std::string& table_name,
+                             const std::string& request_id,
+                             const std::string& payload_signature) {
+    std::lock_guard<std::mutex> lock(update_request_mu_);
+    const auto table = update_request_.find(table_name);
+    if (table != update_request_.end()) {
+      auto it = table->second.find(request_id);
+      if (it != table->second.end()) {
+        auto record = it->second;
+        if (record->payload_signature != payload_signature) {
+          return {record, RegisterResult::CONFLICT};
+        }
+        return {record, RegisterResult::DUPLICATE};
+      }
+    }
+
+    const size_t bytes =
+        payload_signature.size() + request_id.size() + table_name.size();
+    if (update_request_count_ >= max_update_requests_ ||
+        bytes > max_update_request_bytes_ - update_request_bytes_) {
+      throw std::runtime_error("Update request retention capacity exhausted");
+    }
+    auto record               = std::make_shared<UpdateRequestRecord>();
+    record->payload_signature = payload_signature;
+    update_request_[table_name].emplace(request_id, record);
+    ++update_request_count_;
+    update_request_bytes_ += bytes;
+    return {record, RegisterResult::NEW_REQUEST};
   }
 
   std::unique_ptr<BaseKV> base_kv_;
