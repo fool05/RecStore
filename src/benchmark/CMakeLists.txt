@@ -79,3 +79,15 @@ target_link_libraries(recstore_mixed_benchmark PUBLIC
     Folly::folly
     OpenMP::OpenMP_CXX
 )
+
+
+add_executable(extendible_hash_split_benchmark
+    storage/extendible_hash_split_benchmark.cc
+)
+
+target_link_libraries(extendible_hash_split_benchmark PRIVATE
+    extendible_hash
+    base
+    pthread
+    base_memory
+)
